@@ -21,8 +21,8 @@ what the phone sees).
 The vpcd client resets the card when the phone does, and sends each command of the
 phone's; the card's answer goes back as it came.  A client that connects again finds the
 card as it left it (its session there is over: the phone's next one starts with a reset).  Standard
-library only; a reader needs pcsc-lite (Debian: pcscd, libpcsclite1), the core its host
-library (cargo +stable build -p shim-host --release).
+library only; a reader needs pcsc-lite on Linux (Debian: pcscd, libpcsclite1) or PCSC.framework
+on macOS, the core its host library (cargo +stable build -p shim-host --release).
 
 The messages are vsmartcard's (crates/shim/src/transport/relay.rs): the vpcd client is
 the reader (vpcd), this the card (vicc), which listens: a message is the length of its
@@ -62,25 +62,39 @@ class CardError(Exception):
 
 
 class Pcsc:
-    """pcsc-lite, through ctypes: one reader's card, used exclusively, with T=0."""
-    D = ctypes.c_ulong  # pcsc-lite's DWORD, LONG and handles
-    SCOPE_SYSTEM, SHARE_EXCLUSIVE, SHARE_DIRECT, PROTOCOL_T0 = 2, 1, 3, 1
+    """pcsc-lite (Linux) or PCSC.framework (macOS), through ctypes: one reader's card, used
+    exclusively, with T=0."""
+    IS_MAC = sys.platform == 'darwin'
+    D = ctypes.c_uint32 if IS_MAC else ctypes.c_ulong  # DWORD
+    H = ctypes.c_int32 if IS_MAC else ctypes.c_long    # LONG and handles
+    SCOPE_SYSTEM, SHARE_EXCLUSIVE, SHARE_SHARED, SHARE_DIRECT = 2, 1, 2, 3
+    PROTOCOL_T0, PROTOCOL_T1 = 1, 2
     LEAVE_CARD, RESET_CARD = 0, 1
     ERRORS = {0x8010000C: 'no card', 0x80100069: 'no card', 0x8010000F: 'the card does not take T=0',
               0x8010000B: 'another program uses the card', 0x8010001D: 'pcscd does not run',
               0x8010006A: 'pcscd refuses this user (use sudo)', 0x80100066: 'the card does not answer'}
 
     class IoRequest(ctypes.Structure):
-        _fields_ = [('protocol', ctypes.c_ulong), ('length', ctypes.c_ulong)]
+        _fields_ = [
+            ('protocol', ctypes.c_uint32 if sys.platform == 'darwin' else ctypes.c_ulong),
+            ('length', ctypes.c_uint32 if sys.platform == 'darwin' else ctypes.c_ulong),
+        ]
 
     def __init__(self):
-        self.lib = ctypes.CDLL(ctypes.util.find_library('pcsclite') or 'libpcsclite.so.1')
-        self.context, self.card, self.reader = self.D(), None, None
+        lib_path = ('/System/Library/Frameworks/PCSC.framework/PCSC' if self.IS_MAC
+                    else (ctypes.util.find_library('pcsclite') or 'libpcsclite.so.1'))
+        self.lib = ctypes.CDLL(lib_path)
+        for fn in ('SCardEstablishContext', 'SCardReleaseContext', 'SCardListReaders',
+                   'SCardConnect', 'SCardReconnect', 'SCardDisconnect', 'SCardStatus', 'SCardTransmit'):
+            getattr(self.lib, fn).restype = self.H
+        self.context, self.card, self.reader = self.H(0), None, None
         self.establish()
 
     def establish(self):
         """A new PC/SC context (pcscd may have been started again since the last)."""
-        self.lib.SCardReleaseContext(self.context)
+        if self.context.value:
+            self.lib.SCardReleaseContext(self.context)
+            self.context = self.H(0)
         self.call('SCardEstablishContext', self.D(self.SCOPE_SYSTEM), None, None, ctypes.byref(self.context))
 
     def call(self, function, *args):
@@ -101,7 +115,7 @@ class Pcsc:
         return [n.decode() for n in names.raw[:size.value].split(b'\0') if n]
 
     def connect(self, share, protocol):
-        card, active = self.D(), self.D()
+        card, active = self.H(0), self.D(0)
         self.call('SCardConnect', self.context, self.reader.encode(), self.D(share), self.D(protocol),
                   ctypes.byref(card), ctypes.byref(active))
         self.card = card
@@ -397,8 +411,16 @@ def main():
         if a.list:
             for card.reader in readers:
                 try:
-                    card.connect(card.SHARE_DIRECT, 0)  # (the card is left as it is)
-                    print('%s: %s' % (card.reader, card.atr().hex().upper() or 'no card'))
+                    try:
+                        card.connect(card.SHARE_DIRECT, 0)  # (the card is left as it is)
+                        atr = card.atr()
+                    except CardError:
+                        atr = b''
+                    if not atr and card.IS_MAC:
+                        card.close()
+                        card.connect(card.SHARE_SHARED, card.PROTOCOL_T0 | card.PROTOCOL_T1)
+                        atr = card.atr()
+                    print('%s: %s' % (card.reader, atr.hex().upper() or 'no card'))
                 except CardError as e:
                     print('%s: %s' % (card.reader, e))
                 card.close()
